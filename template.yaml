@@ -1,0 +1,205 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  assurance-ops: polls an AWS Assurance environment, publishes change events to
+  EventBridge and archives finished assessments to S3.
+
+Parameters:
+  EnvironmentArn:
+    Type: String
+    Description: ARN of the AWS Assurance environment to watch.
+    AllowedPattern: "arn:aws[a-zA-Z-]*:assurance:[a-z0-9-]+:[0-9]{12}:environment/[a-zA-Z0-9][a-zA-Z0-9-]*"
+  Projects:
+    Type: String
+    Default: ""
+    Description: Comma-separated project names. Leave empty to watch every project.
+  PollSchedule:
+    Type: String
+    Default: rate(15 minutes)
+    Description: EventBridge Scheduler expression for the poller.
+  ArchiveJournal:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Store the assessment journal with each snapshot.
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+    Description: Days to keep the functions' logs.
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [arm64]
+    Environment:
+      Variables:
+        ASSURANCE_ENVIRONMENT: !Ref EnvironmentArn
+
+Resources:
+  StateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+
+  ArchiveBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  ArchiveBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArchiveBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt ArchiveBucket.Arn
+              - !Sub "${ArchiveBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  PollLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: !Ref LogRetentionDays
+
+  PollFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: makefile
+    Properties:
+      CodeUri: .
+      Handler: assurance_ops.handlers.poll
+      MemorySize: 256
+      Timeout: 900
+      # The next scheduled run is the retry.
+      EventInvokeConfig:
+        MaximumRetryAttempts: 0
+      LoggingConfig:
+        LogGroup: !Ref PollLogGroup
+      Environment:
+        Variables:
+          ASSURANCE_PROJECTS: !Ref Projects
+          STATE_TABLE: !Ref StateTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action:
+                - assurance:GetControlStatus
+                - assurance:ListControlGroups
+                - assurance:ListControls
+                - assurance:ListEnabledFrameworks
+                - assurance:ListProjects
+              Resource: !Ref EnvironmentArn
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt StateTable.Arn
+            - Effect: Allow
+              Action: events:PutEvents
+              Resource: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:event-bus/default"
+      Events:
+        Schedule:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: !Ref PollSchedule
+
+  ArchiveFailures:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  ArchiveLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: !Ref LogRetentionDays
+
+  ArchiveFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: makefile
+    Properties:
+      CodeUri: .
+      Handler: assurance_ops.handlers.archive
+      MemorySize: 512
+      Timeout: 300
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt ArchiveFailures.Arn
+      LoggingConfig:
+        LogGroup: !Ref ArchiveLogGroup
+      Environment:
+        Variables:
+          ARCHIVE_BUCKET: !Ref ArchiveBucket
+          ARCHIVE_JOURNAL: !Ref ArchiveJournal
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action:
+                - assurance:GetAssessment
+                - assurance:GetControlStatus
+                - assurance:GetEvidence
+                - assurance:GetEvidenceContent
+                - assurance:ListAssessmentAnnotations
+                - assurance:ListAssessmentJournalRecords
+              Resource: !Ref EnvironmentArn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub "${ArchiveBucket.Arn}/*"
+            # Without ListBucket, S3 answers 403 instead of 404 for a snapshot that is not there yet.
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !GetAtt ArchiveBucket.Arn
+      Events:
+        AssessmentFinished:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source: [assurance-ops]
+              detail-type: [Assessment Finished]
+              detail:
+                environmentId:
+                  - !Select [1, !Split ["/", !Ref EnvironmentArn]]
+
+Outputs:
+  ArchiveBucketName:
+    Value: !Ref ArchiveBucket
+  StateTableName:
+    Value: !Ref StateTable
+  ArchiveFailuresQueueUrl:
+    Description: Events whose assessment could not be archived after three attempts.
+    Value: !Ref ArchiveFailures
