@@ -18,7 +18,19 @@ uv tool install assurance-ops
 
 `pipx install assurance-ops` works too, or `pip install assurance-ops` in a virtual environment.
 
-The commands use your normal AWS credentials, with `--profile` and `--region` as in the AWS CLI. If the account has one environment and one project, you do not need to name them.
+The commands use your normal AWS credentials, with `--profile` and `--region` as in the AWS CLI.
+
+## Before you start
+
+The commands only read what AWS Assurance already has, so set it up first, as described in [Getting started](https://docs.aws.amazon.com/assurance/latest/userguide/getting-started.html). You need:
+
+- an environment in the Region you pass with `--region`
+- a project with at least one framework enabled
+- at least one finished assessment
+
+If the account has one environment and one project, you do not need to name them. With more than one, pass `--environment` and `--project`. `poll` reads every project unless you name some.
+
+Before the first assessment finishes, `usage` estimates from the resources currently in scope and `archive` has nothing to copy. If `usage` reports 0 controls, the project has no frameworks enabled.
 
 ## Estimate usage
 
